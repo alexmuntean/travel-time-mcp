@@ -14,13 +14,13 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 
 from mcp.server.fastmcp import FastMCP
 from tzfpy import get_tz
 
-VERSION = "0.1.0"
+VERSION = "0.1.1"
 AGENT = {"User-Agent": f"travel-time-mcp/{VERSION} (+https://github.com/alexmuntean/travel-time-mcp)"}
 GEOCODER = "https://nominatim.openstreetmap.org/search?"
 ROADS = "https://routing.openstreetmap.de/routed-{profile}/route/v1/driving/{lon1},{lat1};{lon2},{lat2}?overview=false"
@@ -29,6 +29,7 @@ MODES = {"walk": ("foot", "walking"), "car": ("car", "driving"), "bike": ("bike"
 SOURCES = "OpenStreetMap contributors (https://www.openstreetmap.org/copyright)"
 TIMETABLES = "Transitous (https://transitous.org/sources/)"
 SECONDS = 40
+WALK_SECONDS = 1500  # to the first stop and from the last one
 BUSY = "The map service did not answer. Try again."
 
 mcp = FastMCP("travel-time")
@@ -143,13 +144,28 @@ def trip(itinerary, tz):
             "changes": itinerary.get("transfers", 0), "steps": steps}
 
 
+def nearer(moment, now):
+    """The same weekday and hour 7 to 13 days from now, or None when the wanted day is not after that."""
+    weeks = (moment - now).days // 7 - 1
+    return moment - timedelta(weeks=weeks) if weeks > 0 else None
+
+
+async def connections(start, end, moment, arrive_by, count):
+    query = {"fromPlace": f"{start[0]},{start[1]}", "toPlace": f"{end[0]},{end[1]}", "time": moment.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+             "arriveBy": str(arrive_by).lower(), "numItineraries": count, "maxPreTransitTime": WALK_SECONDS, "maxPostTransitTime": WALK_SECONDS}
+    data = await fetch(TRANSIT + urllib.parse.urlencode(query))
+    running = [i for i in data.get("itineraries", []) if not any(leg.get("cancelled") for leg in i["legs"])]
+    return running[-count:] if arrive_by else running[:count], data.get("direct") or []
+
+
 @mcp.tool()
 async def get_transit_route(origin: str, destination: str, when: str = "", arrive_by: bool = False, options: int = 3) -> str:
     """Public transport from one place to another: bus, metro, tram, train, ferry, with lines, stops, changes and times. Also long trips between cities or countries.
 
     Places as in get_travel_time. when: local time at the origin, "2027-02-18T11:35"; empty means now. arrive_by: when is the latest arrival. options 1-5.
     Times are local at the origin and come from published timetables; "live" marks real-time data. No ticket prices, and some operators are missing, so no result
-    does not prove that there is no connection. Far-off dates can still change: check the operator before buying or travelling.
+    does not prove that there is no connection. City timetables often reach only a few weeks ahead: then the answer has "timetable_of", another day it was taken
+    from, and you must say so. On such a day a long trip may end with a long walk; ask for the last part (station to address) on its own. For an airport or a big place name its station or terminal. Check the operator before buying or travelling.
     """
     try:
         start, end = await place(origin), await place(destination)
@@ -162,17 +178,21 @@ async def get_transit_route(origin: str, destination: str, when: str = "", arriv
                 raise ValueError('when must look like 2027-02-18T11:35.') from None
             moment = moment if moment.tzinfo else moment.replace(tzinfo=tz)
         count = min(5, max(1, options))
-        query = {"fromPlace": f"{start[0]},{start[1]}", "toPlace": f"{end[0]},{end[1]}", "time": moment.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-                 "arriveBy": str(arrive_by).lower(), "numItineraries": count}
-        data = await fetch(TRANSIT + urllib.parse.urlencode(query))
-        running = [i for i in data.get("itineraries", []) if not any(leg.get("cancelled") for leg in i["legs"])]
-        trips = [trip(i, tz) for i in (running[-count:] if arrive_by else running[:count])]
+        found, direct = await connections(start, end, moment, arrive_by, count)
+        shown = None
+        other = None if found else nearer(moment, datetime.now(timezone.utc))
+        if other:
+            found, direct = await connections(start, end, other, arrive_by, count)
+            shown = other.astimezone(tz).strftime("%Y-%m-%d") if found else None
+        trips = [trip(i, tz) for i in found]
     except Exception as exc:
         return json.dumps({"error": reason(exc)}, ensure_ascii=False)
     out = {"from": start[2], "to": end[2], "times_in": str(tz), "options": trips, "maps_link": maps_link(start, end, "transit"), "source": f"{TIMETABLES}, {SOURCES}"}
+    if shown:
+        out |= {"timetable_of": shown, "note": f"No timetable is published yet for the day you asked. This is the same weekday on {shown}: lines and durations are a guide, look again closer to the trip."}
     if not trips:
         out["note"] = "No connection found in the timetables for this time. Try another time, or look at the operator's site."
-    walks = [round(d["duration"] / 60) for d in data.get("direct") or [] if all(leg["mode"] == "WALK" for leg in d["legs"])]
+    walks = [round(d["duration"] / 60) for d in direct if all(leg["mode"] == "WALK" for leg in d["legs"])]
     if walks:
         out["on_foot_minutes"] = min(walks)
     return json.dumps(out, ensure_ascii=False)

@@ -26,6 +26,7 @@ You need [uv](https://docs.astral.sh/uv/). It installs the few Python packages b
 
 - Car times are without traffic or parking. Walking times are for an adult without stops.
 - Transit times come from published timetables. Some operators are missing, there are no ticket prices, and dates far ahead can still change.
+- City timetables are often published only a few weeks ahead. For a later day the server looks at the same weekday 7 to 13 days from now and says so (`timetable_of`).
 - Place names are matched by a search, so the answer always says which place was used (`found_as`, or `from` and `to`).
 
 ## The services behind it

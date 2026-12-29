@@ -7,6 +7,7 @@ import asyncio
 import json
 import sys
 import unittest
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
@@ -67,6 +68,28 @@ class Tests(unittest.TestCase):
         self.assertIn("when must look like", self.call(t.get_transit_route, "41.79,12.25", "41.9,12.5", "tomorrow")["error"])
         self.answer = OSError("down")
         self.assertEqual(self.call(t.get_transit_route, "41.79,12.25", "41.9,12.5")["error"], t.BUSY)
+
+    def test_nearer_day(self):
+        now = datetime(2026, 12, 29, 12, tzinfo=timezone.utc)
+        far = datetime(2027, 2, 18, 11, tzinfo=timezone.utc)
+        near = t.nearer(far, now)
+        self.assertEqual((near.weekday(), near.hour), (far.weekday(), 11))
+        self.assertTrue(timedelta(days=7) <= near - now < timedelta(days=14), near)
+        self.assertIsNone(t.nearer(now + timedelta(days=10), now))
+
+    def test_far_day_uses_a_near_timetable(self):
+        full = {"itineraries": [{"duration": 2100, "startTime": WALK["startTime"], "endTime": TRAIN["endTime"], "legs": [WALK, TRAIN]}]}
+        plans = [{"itineraries": []}, full]
+        inner = t.fetch
+
+        async def fetch(url):
+            self.answer = plans.pop(0)
+            return await inner(url)
+        t.fetch = fetch
+        far = (datetime.now(timezone.utc) + timedelta(days=60)).strftime("%Y-%m-%dT%H:%M")
+        out = self.call(t.get_transit_route, "41.79,12.25", "41.9,12.5", far)
+        self.assertEqual(len(out["options"]), 1)
+        self.assertIn(out["timetable_of"], out["note"])
 
 
 unittest.main()
